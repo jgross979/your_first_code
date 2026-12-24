@@ -233,6 +233,7 @@ export const PLANETS = [
     color: '#6fa8ff',
     appearance: { style: 'earth', clouds: true },
     surfaceMap: 'earth',
+    minAltitudeKm: 0.3,
     info: {
       subtitle: 'Our home — the only known world with life',
       summary:

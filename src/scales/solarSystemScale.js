@@ -50,7 +50,7 @@ export default {
         const systemFade = 1 - smoothstep(3500, 8000, dO);
         const sunPos = sun.worldPosition;
 
-        for (const b of list) b.syncUniforms(sunPos);
+        for (const b of list) b.syncUniforms(frame, sunPos);
         belts.forEach((b) => {
           b.material.opacity = b.userData.baseOpacity * systemFade;
           b.visible = systemFade > 0.01;
