@@ -50,6 +50,19 @@ export class InfoPanel {
     this.el.classList.remove('open');
   }
 
+  /** Refresh the "Right now" section with facts computed from the simulation. */
+  updateLive(facts, date) {
+    const sec = this.el.querySelector('.live');
+    if (!sec) return;
+    sec.hidden = !facts.length;
+    const html = facts.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join('');
+    const dl = sec.querySelector('.live-facts');
+    if (dl.innerHTML !== html) dl.innerHTML = html;
+    const d = date.toISOString().slice(0, 10);
+    const de = sec.querySelector('.live-date');
+    if (de.textContent !== d) de.textContent = d;
+  }
+
   #render(f) {
     this.current = f;
     const info = f.info || {};
@@ -71,6 +84,7 @@ export class InfoPanel {
         <h2>${esc(f.name)}</h2>
         ${info.subtitle ? `<p class="subtitle">${esc(info.subtitle)}</p>` : ''}
         ${info.summary ? `<p class="summary">${esc(info.summary)}</p>` : ''}
+        <section class="live" hidden><h3><span class="pulse"></span>Right now <span class="live-date"></span></h3><dl class="live-facts"></dl></section>
         ${facts ? `<dl class="facts">${facts}</dl>` : ''}
         ${sections}
         ${fun ? `<section class="fun"><h3>Did you know?</h3><ul>${fun}</ul></section>` : ''}

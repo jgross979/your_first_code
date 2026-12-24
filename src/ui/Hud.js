@@ -8,14 +8,17 @@ const RATES = [
   { label: '1 mo/s', rate: 2629800 },
 ];
 
-const fmtKm = (km) => {
+export const fmtKm = (km) => {
   if (km < 1) return `${Math.round(km * 1000)} m`;
+  if (km < 100) return `${km.toFixed(1)} km`;
   if (km < 1e6) return `${Math.round(km).toLocaleString()} km`;
   if (km < 1e9) return `${(km / 1e6).toFixed(km < 1e7 ? 2 : 1)} million km`;
   return `${(km / 1e9).toFixed(2)} billion km`;
 };
 
-/** Breadcrumb, altitude readout, time controls and the body navigator. */
+const fmtLatLon = (lat, lon) => `${Math.abs(lat).toFixed(3)}° ${lat >= 0 ? 'N' : 'S'}, ${Math.abs(lon).toFixed(3)}° ${lon >= 0 ? 'E' : 'W'}`;
+
+/** Breadcrumb, altitude/location readout, time controls and the body navigator. */
 export class Hud {
   constructor(root, { clock, onNavigate }) {
     this.clock = clock;
@@ -66,7 +69,6 @@ export class Hud {
   buildNavigator(universe) {
     const item = (f, depth) => {
       const kids = f.focusChildren.filter((c) => !c.isRegion || c.focusChildren.length);
-      // Show physical children (moons) under planets, regions' members under regions.
       const ordered = [...kids].sort((a, b) => (a.orbitRadius ?? 0) - (b.orbitRadius ?? 0) || (a.def.ly ?? 0) - (b.def.ly ?? 0));
       const inner = ordered.map((c) => item(c, depth + 1)).join('');
       return `<li class="d${depth} t-${f.type}"><button data-nav="${f.id}">${f.name}</button>${inner ? `<ul>${inner}</ul>` : ''}</li>`;
@@ -74,13 +76,16 @@ export class Hud {
     this.navList.innerHTML = `<ul>${item(universe.root, 0)}</ul>`;
   }
 
-  update({ path, focus, rig, mapActive }) {
-    const key = path.map((p) => p.id).join('/') + (mapActive ? '/map' : '');
+  /**
+   * @param surface  { lat, lon, solarTime } when hovering low over a mapped body, else null
+   */
+  update({ path, focus, rig, surface }) {
+    const key = path.map((p) => p.id).join('/') + (surface ? '/surface' : '');
     if (key !== this.lastCrumbKey) {
       this.lastCrumbKey = key;
       this.crumbs.innerHTML =
-        path.map((p, i) => `<button data-nav="${p.id}" class="${i === path.length - 1 && !mapActive ? 'cur' : ''}">${p.name}</button>`).join('<span>›</span>') +
-        (mapActive ? '<span>›</span><button class="cur">Surface map</button>' : '');
+        path.map((p, i) => `<button data-nav="${p.id}" class="${i === path.length - 1 && !surface ? 'cur' : ''}">${p.name}</button>`).join('<span>›</span>') +
+        (surface ? '<span>›</span><button class="cur">Surface</button>' : '');
       for (const b of this.navList.querySelectorAll('button')) b.classList.toggle('cur', b.dataset.nav === focus.id);
     }
     const d = this.clock.date();
@@ -88,8 +93,15 @@ export class Hud {
 
     let text = '';
     if (rig.flying) text = 'Travelling…';
-    else if (focus.kmPerUnit) text = `Altitude above ${focus.name}: ${fmtKm(rig.altitude * focus.kmPerUnit)}`;
-    else text = focus.id === 'local-neighborhood' ? 'Distances compressed · directions are real' : 'Distances compressed so everything fits';
+    else if (focus.kmPerUnit) {
+      const alt = fmtKm(rig.altitude * focus.kmPerUnit);
+      const compact = window.innerWidth < 720;
+      if (surface && compact) text = `${alt} up · ${fmtLatLon(surface.lat, surface.lon)} · ${surface.solarTime} local`;
+      else {
+        text = `Altitude above ${focus.name}: ${alt}`;
+        if (surface) text += ` · ${fmtLatLon(surface.lat, surface.lon)} · local solar time ${surface.solarTime}`;
+      }
+    } else text = focus.id === 'local-neighborhood' ? 'Distances compressed · directions are real' : 'Distances compressed so everything fits';
     if (this.readout.textContent !== text) this.readout.textContent = text;
   }
 }

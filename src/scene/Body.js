@@ -2,10 +2,18 @@ import * as THREE from 'three';
 import { CSS2DObject } from 'three/addons/renderers/CSS2DRenderer.js';
 import { createEarthMaterial, createAtmosphereMaterial } from './earthMaterials.js';
 import { makeRingTexture } from './TextureFactory.js';
+import { TileLayer } from './TileLayer.js';
+import { SURFACE_MAPS } from '../data/mapLayers.js';
+import { smoothstep } from './coords.js';
 
 const DEG = Math.PI / 180;
 const EARTH_RADIUS_KM = 6371;
 const SUN_DISPLAY_RADIUS = 20;
+export const AU_KM = 149597870.7;
+export const LY_KM = 9.4607e12;
+
+const tmpQ = new THREE.Quaternion();
+const tmpV = new THREE.Vector3();
 
 /**
  * Anything the camera can focus on: a star, planet, moon, or an abstract
@@ -16,7 +24,7 @@ const SUN_DISPLAY_RADIUS = 20;
  *     orbitLine
  *     root            (moves along the orbit, never rotates)
  *       tiltGroup     (axial tilt)
- *         spinGroup   (daily rotation) -> surface mesh, clouds
+ *         spinGroup   (daily rotation) -> surface mesh, clouds, map tiles
  *         rings, atmosphere
  *       label, marker, glow sprites
  */
@@ -37,18 +45,24 @@ export class Focusable {
     this.worldPosition = new THREE.Vector3();
     this.labelVisible = false;
   }
-  get minDistance() { return this.def.minDistance ?? this.radius * 1.03; }
+  get minDistance() {
+    if (this.def.minAltitudeKm && this.def.radiusKm) return this.radius * (1 + this.def.minAltitudeKm / this.def.radiusKm);
+    return this.def.minDistance ?? this.radius * 1.03;
+  }
   get zoomOutLimit() { return this.def.zoomOutLimit ?? this.radius * 40; }
-  get viewDistance() { return this.def.viewDistance ?? this.radius * 4; }
+  get viewDistance() { return this.def.viewDistance ?? this.radius * (this.type === 'star' && this.id !== 'sun' ? 12 : 4); }
   get maxDistance() { return this.def.maxDistance ?? Infinity; }
-  get infoRange() { return this.def.infoRange ?? this.radius * 14; }
+  get infoRange() { return this.def.infoRange ?? this.radius * (this.type === 'star' ? 40 : 14); }
   get isRegion() { return this.type === 'region'; }
   update() {}
   updateWorldPosition() { this.root.getWorldPosition(this.worldPosition); }
   /** km per scene unit near this body, for altitude readouts. */
   get kmPerUnit() { return this.def.radiusKm && this.radius ? this.def.radiusKm / this.radius : null; }
   getSpinQuaternion(target) { return target.identity(); }
+  getAxisQuaternion(target) { return target.identity(); }
   requestDetail() {}
+  /** Real (uncompressed) position in km, scene axes, Sun at the origin. */
+  realPosition(target = new THREE.Vector3()) { return target.set(0, 0, 0); }
 }
 
 /** A focus point with no geometry of its own. */
@@ -85,7 +99,7 @@ export class Body extends Focusable {
     return def.type === 'moon' ? Math.max(r, 0.03) : r;
   }
 
-  /** Compressed orbital radius in scene units (see README: "scales"). */
+  /** Compressed orbital radius in scene units (see README: "What's real"). */
   static displayOrbitRadius(def, parent) {
     const o = def.orbit;
     if (!o) return 0;
@@ -142,7 +156,7 @@ export class Body extends Focusable {
       this.spinGroup.add(this.mesh);
       this.atmosphere = new THREE.Mesh(new THREE.SphereGeometry(R * 1.06, 96, 64), createAtmosphereMaterial());
       this.tiltGroup.add(this.atmosphere);
-      this.#loadEarth(geo);
+      this.#loadEarth();
     } else {
       this.material = new THREE.MeshStandardMaterial({
         color: new THREE.Color(...(a.base || a.bands?.[0] || [160, 160, 160]).map((c) => c / 255)),
@@ -161,6 +175,7 @@ export class Body extends Focusable {
       }
     }
     this.mesh.userData.focusable = this;
+    if (this.atmosphere) this.atmosphereStrength = this.atmosphere.material.uniforms.strength.value;
 
     if (def.rings) {
       const inner = (def.rings.innerKm / def.radiusKm) * R;
@@ -200,6 +215,16 @@ export class Body extends Focusable {
       const [day, night, water] = await Promise.all([load('day.jpg'), load('night.jpg'), load('water.png', false)]);
       this.material = createEarthMaterial({ day, night, water });
       this.mesh.material = this.material;
+      const mapConfig = SURFACE_MAPS[this.def.surfaceMap];
+      if (mapConfig) {
+        // Tiles share the globe's uniforms so lighting matches exactly.
+        const shared = this.material.uniforms;
+        this.tileLayer = new TileLayer(this, mapConfig, shared, (u) => {
+          const m = createEarthMaterial({ day: null, night: null, water: null }, { tile: true });
+          for (const k of ['nightMap', 'waterMap', 'sunView', 'nightFloor', 'rimStrength', 'glint']) m.uniforms[k] = u[k];
+          return m;
+        });
+      }
     } catch (e) {
       console.warn('Earth textures failed to load', e);
     }
@@ -281,7 +306,9 @@ export class Body extends Focusable {
   update(days) {
     const o = this.def.orbit;
     if (o && this.parent) {
-      const L = o.meanLongitudeJ2000 != null ? o.meanLongitudeJ2000 * DEG : this.phase0;
+      // Mean longitude is measured from the equinox; the orbit frame is already
+      // turned by the ascending node, so measure from the node here.
+      const L = o.meanLongitudeJ2000 != null ? (o.meanLongitudeJ2000 - (o.node ?? 0)) * DEG : this.phase0;
       const theta = L + (2 * Math.PI * days) / o.periodDays;
       this.orbitAngle = theta;
       this.root.position.set(Math.cos(theta) * this.orbitRadius, 0, -Math.sin(theta) * this.orbitRadius);
@@ -297,14 +324,64 @@ export class Body extends Focusable {
     }
   }
 
-  /** Call after the scene's world matrices are updated. */
-  syncUniforms(sunPos) {
-    if (this.material?.uniforms?.sunPosition) this.material.uniforms.sunPosition.value.copy(sunPos);
-    if (this.atmosphere) this.atmosphere.material.uniforms.sunPosition.value.copy(sunPos);
+  /** Call after world matrices are current: lighting uniforms, fades, map tiles. */
+  syncUniforms(frame, sunPos) {
+    const { camera } = frame;
+    const sunView = tmpV.copy(sunPos).applyMatrix4(camera.matrixWorldInverse);
+    const u = this.material?.uniforms;
+    // Altitude in radii decides near-ground fades.
+    const altR = this.radius ? camera.position.distanceTo(this.worldPosition) / this.radius - 1 : Infinity;
+    if (u?.sunView) {
+      u.sunView.value.copy(sunView);
+      // Near the ground, keep the night side readable as a map.
+      u.nightFloor.value = 0.012 + 0.5 * (1 - smoothstep(0.02, 0.4, altR));
+      u.rimStrength.value = smoothstep(0.01, 0.3, altR);
+      u.glint.value = smoothstep(0.004, 0.06, altR);
+    }
+    if (this.atmosphere) {
+      const au = this.atmosphere.material.uniforms;
+      au.sunView.value.copy(sunView);
+      au.strength.value = this.atmosphereStrength * smoothstep(0.03, 0.25, altR);
+      this.atmosphere.visible = au.strength.value > 0.001;
+    }
+    if (this.clouds) {
+      this.clouds.material.opacity = smoothstep(0.02, 0.15, altR);
+      this.clouds.visible = this.clouds.material.opacity > 0.01;
+    }
+    this.tileLayer?.update(frame);
   }
 
   getSpinQuaternion(target) {
     return this.spinGroup.getWorldQuaternion(target);
+  }
+
+  /** Orientation of the spin axis (local +Y = north pole). */
+  getAxisQuaternion(target) {
+    return this.tiltGroup.getWorldQuaternion(target);
+  }
+
+  /** Real position in km (circular orbits; directions match the scene). */
+  realPosition(target = new THREE.Vector3()) {
+    if (!this.parent) {
+      if (this.def.ly) return target.copy(this.root.position).normalize().multiplyScalar(this.def.ly * LY_KM);
+      return target.set(0, 0, 0);
+    }
+    this.parent.realPosition(target);
+    const o = this.def.orbit;
+    const r = o.au ? o.au * AU_KM : o.km;
+    const local = new THREE.Vector3(Math.cos(this.orbitAngle) * r, 0, -Math.sin(this.orbitAngle) * r);
+    local.applyQuaternion(this.orbitFrame.getWorldQuaternion(tmpQ));
+    return target.add(local);
+  }
+
+  /** Latitude/longitude (degrees) under a world-space point, in this body's rotating frame. */
+  latLonOf(worldPoint) {
+    const v = worldPoint.clone().sub(this.worldPosition).normalize();
+    v.applyQuaternion(this.getSpinQuaternion(tmpQ).invert());
+    return {
+      lat: THREE.MathUtils.radToDeg(Math.asin(THREE.MathUtils.clamp(v.y, -1, 1))),
+      lon: THREE.MathUtils.radToDeg(Math.atan2(-v.z, v.x)),
+    };
   }
 
   setLabelVisible(v) {
